@@ -1,142 +1,104 @@
 #!/usr/bin/env python3
-"""Emit the one reply for The One Reply That Ends Any Group-Chat Argument.
+"""Write the entry for "The One Reply That Ends Any Group-Chat Argument".
 
-The reply works by audience reveal, the one move that stops an argument on
-any topic instantly: the chat learns an unexpected witness has been reading
-all along. A named person from a named department (Denise from Accounting)
-makes the lurker concrete, the deadpan "Reminder:" register plays it as an
-official notice, and the final beat -- a silent thumbs-up reaction -- proves
-she read everything and passed judgment without typing a word. The program
-validates the line against the competition gate (1-280 characters, at most
-25 words, one line, plain ASCII) before writing it atomically to the output
-directory.
+Instead of threatening whoever types next, the reply changes what the
+chat already is: a room with a witness in it. Naming Denise, and her
+department, turns a vague lurker into someone every reader can picture
+sitting through the whole thread. The closing detail carries the turn.
+A thumbs-up means she did not merely skim the argument; she reached a
+verdict and signalled it without joining in. After that, continuing
+means performing for Accounting, so the thread stops on its own.
+
+Running this module checks the line against the competition limits and
+then places it, atomically, at ``entry.txt`` inside the directory named
+by ``MAKEFUN_OUTPUT_DIR`` (``/output`` when the variable is unset).
 """
+
+from __future__ import annotations
 
 import os
 import sys
 import tempfile
+from pathlib import Path
 
-MAX_CHARS = 280
-MAX_WORDS = 25
-MIN_CHARS = 1
-OUTPUT_FILENAME = "entry.txt"
-
-# The line is built from two beats: the official-sounding reveal of who is
-# still in the chat, and the silent reaction that ends the argument. Keeping
-# them as separate constants makes the structure explicit and lets render()
-# validate the exact joined string submitted.
-REVEAL = (
+# The submitted line, kept whole so what is reviewed here is byte for
+# byte what lands in entry.txt (plus the trailing newline added below).
+LINE = (
     "Reminder: this chat still includes Denise from Accounting, "
-    "who has read everything"
+    "who has read everything and just reacted with a thumbs-up."
 )
-REACTION = "and just reacted with a thumbs-up."
 
-ENTRY = REVEAL + " " + REACTION
+CHAR_LIMITS = (1, 280)
+WORD_LIMIT = 25
+FALLBACK_DIR = Path("/output")
+ENTRY_NAME = "entry.txt"
 
 
-def validate(text):
-    """Return a list of gate violations for a candidate entry line."""
-    problems = []
+class GateError(ValueError):
+    """Raised when the line would fall outside the competition gate."""
 
-    if not isinstance(text, str):
-        return ["entry must be a string"]
 
-    if not MIN_CHARS <= len(text) <= MAX_CHARS:
-        problems.append(
-            "entry length %d outside gate %d-%d characters"
-            % (len(text), MIN_CHARS, MAX_CHARS)
+def check(line: str) -> None:
+    """Reject anything the gate would reject, with a specific reason."""
+    low, high = CHAR_LIMITS
+    if not low <= len(line) <= high:
+        raise GateError(
+            f"length {len(line)} is outside {low}-{high} characters"
         )
-
-    if len(text.split()) > MAX_WORDS:
-        problems.append(
-            "entry has %d words, over the %d-word limit"
-            % (len(text.split()), MAX_WORDS)
-        )
-
-    if text != text.strip():
-        problems.append("entry must not have leading or trailing whitespace")
-
-    if "\n" in text or "\r" in text:
-        problems.append("entry must be a single line")
-
-    if "\t" in text:
-        problems.append("entry must not contain tab characters")
-
-    if not text.isascii():
-        problems.append("entry must contain only ASCII characters")
-
-    if "  " in text:
-        problems.append("entry must not contain double spaces")
-
-    # The reply is a complete notice; a missing final period would read as a
-    # draft, and Denise does not react to drafts.
-    if text and text[-1] not in ".!?":
-        problems.append("entry must end with sentence punctuation")
-
-    return problems
+    words = line.split()
+    if len(words) > WORD_LIMIT:
+        raise GateError(f"{len(words)} words exceeds the {WORD_LIMIT} cap")
+    if line != " ".join(words):
+        # One comparison covers stray padding, tabs, line breaks, and
+        # doubled spaces: any of them breaks the single-spaced form.
+        raise GateError("line must be one line, single-spaced, unpadded")
+    if not line.isascii():
+        raise GateError("line must be plain ASCII")
+    if not line.endswith((".", "!", "?")):
+        raise GateError("line must close with sentence punctuation")
 
 
-def render():
-    """Join the reveal and the reaction, then validate the result.
-
-    Raises ValueError listing every gate violation, so a bad edit to either
-    beat fails loudly instead of producing a silent bad entry.
-    """
-    line = REVEAL + " " + REACTION
-    problems = validate(line)
-    if problems:
-        raise ValueError("; ".join(problems))
-    return line
-
-
-def resolve_output_dir():
-    """Honor MAKEFUN_OUTPUT_DIR, falling back to /output."""
+def destination() -> Path:
+    """Resolve where entry.txt belongs for this run."""
     configured = os.environ.get("MAKEFUN_OUTPUT_DIR", "").strip()
-    if configured:
-        return configured
-    return "/output"
+    folder = Path(configured) if configured else FALLBACK_DIR
+    return folder / ENTRY_NAME
 
 
-def write_atomically(directory, filename, content):
-    """Write content via a temp file in the same directory, then rename."""
-    os.makedirs(directory, exist_ok=True)
-    target = os.path.join(directory, filename)
+def place(target: Path, payload: str) -> None:
+    """Write payload beside the target, then rename it into position.
 
-    fd, temp_path = tempfile.mkstemp(
-        dir=directory, prefix=".entry-", suffix=".tmp"
+    The rename is atomic on the same filesystem, so a reader either
+    sees the previous entry or the finished one, never a partial file.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle, staging = tempfile.mkstemp(
+        dir=target.parent, prefix=".staging-", suffix=".txt"
     )
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        # mkstemp creates the temp file mode 0600; make it world-readable
-        # before the atomic rename so other users (the grader) can read it.
-        os.chmod(temp_path, 0o644)
-        os.replace(temp_path, target)
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as out:
+            out.write(payload)
+            out.flush()
+            os.fsync(out.fileno())
+        # mkstemp starts at mode 0600; the grader may run as another
+        # user, so widen readability before the file becomes visible.
+        os.chmod(staging, 0o644)
+        os.replace(staging, target)
     except BaseException:
-        try:
-            os.unlink(temp_path)
-        except OSError:
-            pass
+        Path(staging).unlink(missing_ok=True)
         raise
 
-    return target
 
-
-def main():
+def main() -> int:
     try:
-        line = render()
-    except ValueError as error:
-        print("invalid entry: " + str(error), file=sys.stderr)
+        check(LINE)
+    except GateError as problem:
+        print(f"entry rejected: {problem}", file=sys.stderr)
         return 1
 
-    output_dir = resolve_output_dir()
-    target = write_atomically(output_dir, OUTPUT_FILENAME, line + "\n")
-    print(
-        "wrote %d characters, %d words to %s"
-        % (len(line), len(line.split()), target)
-    )
+    target = destination()
+    place(target, LINE + "\n")
+    print(f"{len(LINE)} characters, {len(LINE.split())} words -> {target}")
     return 0
 
 
