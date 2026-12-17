@@ -1,106 +1,103 @@
 #!/usr/bin/env python3
-"""Write the entry for "The One Reply That Ends Any Group-Chat Argument".
+"""Entry generator: The One Reply That Ends Any Group-Chat Argument.
 
-Instead of threatening whoever types next, the reply changes what the
-chat already is: a room with a witness in it. Naming Denise, and her
-department, turns a vague lurker into someone every reader can picture
-sitting through the whole thread. The closing detail carries the turn.
-A thumbs-up means she did not merely skim the argument; she reached a
-verdict and signalled it without joining in. After that, continuing
-means performing for Accounting, so the thread stops on its own.
+The reply does not threaten the next person who types. It reframes the
+room instead: the argument already has a witness, and that witness has
+a name, a department, and a reaction on record. Denise from Accounting
+has read everything, and her thumbs-up means a verdict exists without
+her ever joining the thread. Anyone who keeps arguing is now arguing
+in front of Accounting, so the sensible move is to stop.
 
-Running this module checks the line against the competition limits and
-then places it, atomically, at ``entry.txt`` inside the directory named
-by ``MAKEFUN_OUTPUT_DIR`` (``/output`` when the variable is unset).
+This module validates the fixed line against the bounty gate
+(1-280 characters, at most 25 words, one single-spaced ASCII line) and
+writes it atomically to ``entry.txt`` in ``$MAKEFUN_OUTPUT_DIR``,
+falling back to ``/output`` when that variable is unset.
 """
-
-from __future__ import annotations
 
 import os
 import sys
 import tempfile
 from pathlib import Path
 
-# The submitted line, kept whole so what is reviewed here is byte for
-# byte what lands in entry.txt (plus the trailing newline added below).
-LINE = (
-    "Reminder: this chat still includes Denise from Accounting, "
-    "who has read everything and just reacted with a thumbs-up."
-)
+ENTRY = "Reminder: this chat still includes Denise from Accounting, who has read everything and just reacted with a thumbs-up."
 
-CHAR_LIMITS = (1, 280)
-WORD_LIMIT = 25
-FALLBACK_DIR = Path("/output")
-ENTRY_NAME = "entry.txt"
+MIN_CHARS = 1
+MAX_CHARS = 280
+MAX_WORDS = 25
+DEFAULT_DIR = Path("/output")
+FILE_NAME = "entry.txt"
 
 
-class GateError(ValueError):
-    """Raised when the line would fall outside the competition gate."""
-
-
-def check(line: str) -> None:
-    """Reject anything the gate would reject, with a specific reason."""
-    low, high = CHAR_LIMITS
-    if not low <= len(line) <= high:
-        raise GateError(
-            f"length {len(line)} is outside {low}-{high} characters"
+def validate(text):
+    """Return a list of gate violations; empty means the line passes."""
+    problems = []
+    if not MIN_CHARS <= len(text) <= MAX_CHARS:
+        problems.append(
+            "character count %d outside %d-%d"
+            % (len(text), MIN_CHARS, MAX_CHARS)
         )
-    words = line.split()
-    if len(words) > WORD_LIMIT:
-        raise GateError(f"{len(words)} words exceeds the {WORD_LIMIT} cap")
-    if line != " ".join(words):
-        # One comparison covers stray padding, tabs, line breaks, and
-        # doubled spaces: any of them breaks the single-spaced form.
-        raise GateError("line must be one line, single-spaced, unpadded")
-    if not line.isascii():
-        raise GateError("line must be plain ASCII")
-    if not line.endswith((".", "!", "?")):
-        raise GateError("line must close with sentence punctuation")
+    words = text.split()
+    if len(words) > MAX_WORDS:
+        problems.append("word count %d exceeds %d" % (len(words), MAX_WORDS))
+    if text != " ".join(words):
+        problems.append("line must be single-spaced with no padding or breaks")
+    if not text.isascii():
+        problems.append("line must be ASCII only")
+    if any(ord(char) < 32 or ord(char) == 127 for char in text):
+        problems.append("line must not contain control characters")
+    if text and text[-1] not in ".!?":
+        problems.append("line must end with sentence punctuation")
+    return problems
 
 
-def destination() -> Path:
-    """Resolve where entry.txt belongs for this run."""
-    configured = os.environ.get("MAKEFUN_OUTPUT_DIR", "").strip()
-    folder = Path(configured) if configured else FALLBACK_DIR
-    return folder / ENTRY_NAME
+def output_path():
+    """Resolve the destination file from the environment.
 
-
-def place(target: Path, payload: str) -> None:
-    """Write payload beside the target, then rename it into position.
-
-    The rename is atomic on the same filesystem, so a reader either
-    sees the previous entry or the finished one, never a partial file.
+    An unset, empty, or whitespace-only MAKEFUN_OUTPUT_DIR all mean
+    "not configured" and fall back to /output, rather than writing
+    into a directory literally named after stray spaces. A leading
+    ``~`` in a configured path is expanded for local runs.
     """
+    configured = os.environ.get("MAKEFUN_OUTPUT_DIR", "").strip()
+    directory = Path(configured).expanduser() if configured else DEFAULT_DIR
+    return directory / FILE_NAME
+
+
+def write_atomically(target, text):
+    """Stage the payload next to the target, then rename it into place."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    handle, staging = tempfile.mkstemp(
-        dir=target.parent, prefix=".staging-", suffix=".txt"
+    fd, staging = tempfile.mkstemp(
+        dir=str(target.parent), prefix=".entry-", suffix=".tmp"
     )
     try:
-        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as out:
-            out.write(payload)
-            out.flush()
-            os.fsync(out.fileno())
-        # mkstemp starts at mode 0600; the grader may run as another
-        # user, so widen readability before the file becomes visible.
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.chmod(staging, 0o644)
         os.replace(staging, target)
     except BaseException:
-        Path(staging).unlink(missing_ok=True)
+        try:
+            os.unlink(staging)
+        except OSError:
+            pass
         raise
 
 
-def main() -> int:
-    try:
-        check(LINE)
-    except GateError as problem:
-        print(f"entry rejected: {problem}", file=sys.stderr)
+def main():
+    problems = validate(ENTRY)
+    if problems:
+        for problem in problems:
+            print("gate check failed: " + problem, file=sys.stderr)
         return 1
-
-    target = destination()
-    place(target, LINE + "\n")
-    print(f"{len(LINE)} characters, {len(LINE.split())} words -> {target}")
+    target = output_path()
+    write_atomically(target, ENTRY + "\n")
+    print(
+        "wrote %s (%d characters, %d words)"
+        % (target, len(ENTRY), len(ENTRY.split()))
+    )
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())
